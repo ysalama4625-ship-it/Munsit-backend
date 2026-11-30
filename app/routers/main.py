@@ -273,6 +273,10 @@ def read_users_me(token: str = Depends(oauth2_scheme), db: Session = Depends(get
     if user is None:
         raise HTTPException(status_code=401, detail="المستخدم غير موجود")
     return user
-
+from app.routers import academic, storage, rag, ai_pipeline
+app.include_router(academic.router)
+app.include_router(storage.router)
+app.include_router(rag.router)
+app.include_router(ai_pipeline.router)
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
