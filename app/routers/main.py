@@ -1,21 +1,26 @@
-import subprocess, sys, os, secrets, smtplib
+import subprocess, sys, os, secrets, smtplib, re
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
 # تثبيت المكتبات أوتوماتيك من غير Terminal
-packages = ["fastapi", "uvicorn", "sqlalchemy", "psycopg2-binary", "python-dotenv", "passlib[bcrypt]", "python-jose[cryptography]", "pydantic[email]"]
+packages = ["fastapi", "uvicorn", "sqlalchemy", "psycopg2-binary", "python-dotenv", "passlib[bcrypt]", "python-jose[cryptography]", "pydantic[email]", "slowapi"]
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *packages])
 
 from datetime import datetime, timedelta
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, status, Request
+from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean, text
 from sqlalchemy.orm import sessionmaker, declarative_base, Session
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 from dotenv import load_dotenv
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
 import uvicorn
 
 # 1. تحميل المتغيرات من ملف .env
@@ -23,12 +28,15 @@ load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL")
 SECRET_KEY = os.getenv("SECRET_KEY", "munsit_secret_key_2026")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24
+
+# مدة التوكن بالثواني والدقائق
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+REFRESH_TOKEN_EXPIRE_DAYS = 7
 
 SMTP_EMAIL = os.getenv("SMTP_EMAIL")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 
-OTP_EXPIRE_MINUTES = 5
+OTP_EXPIRE_MINUTES = 10
 MAX_OTP_ATTEMPTS = 5
 RESEND_COOLDOWN_SECONDS = 60
 
@@ -41,7 +49,7 @@ engine = create_engine(
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# 3. نموذج جدول المستخدمين
+# 3. نماذج الجداول (Users + Token Blacklist)
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
@@ -56,9 +64,14 @@ class User(Base):
     otp_last_sent_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
+class BlacklistedToken(Base):
+    __tablename__ = "blacklisted_tokens"
+    id = Column(Integer, primary_key=True, index=True)
+    token = Column(String, unique=True, index=True, nullable=False)
+    blacklisted_at = Column(DateTime, default=datetime.utcnow)
+
 Base.metadata.create_all(bind=engine)
 
-# تحديث أعمدة الجدول تلقائياً في Neon لو الجدول كان موجود مسبقاً
 with engine.begin() as conn:
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified BOOLEAN DEFAULT FALSE;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS otp_hash VARCHAR;"))
@@ -69,7 +82,7 @@ with engine.begin() as conn:
 
 # 4. إعدادات التشفير والـ Token و الـ OTP
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 def get_db():
     db = SessionLocal()
@@ -83,6 +96,17 @@ def verify_password(plain_password, hashed_password):
 
 def get_password_hash(password):
     return pwd_context.hash(password)
+
+def validate_password_strength(password: str):
+    if len(password) < 8:
+        raise ValueError("كلمة المرور يجب أن تكون 8 أحرف على الأقل")
+    if not re.search(r"[A-Z]", password):
+        raise ValueError("كلمة المرور يجب أن تحتوي على حرف كبير واحد على الأقل")
+    if not re.search(r"[a-z]", password):
+        raise ValueError("كلمة المرور يجب أن تحتوي على حرف صغير واحد على الأقل")
+    if not re.search(r"\d", password):
+        raise ValueError("كلمة المرور يجب أن تحتوي على رقم واحد على الأقل")
+    return password
 
 def generate_otp() -> str:
     return f"{secrets.randbelow(1000000):06d}"
@@ -103,7 +127,7 @@ def send_verification_email(to_email: str, full_name: str, otp_code: str):
         <div style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #1a73e8; text-align: center; padding: 15px; background: #f4f7fa; border-radius: 8px; margin: 20px 0;">
             {otp_code}
         </div>
-        <p style="color: #7f8c8d; font-size: 13px;">صلاحية هذا الكود <strong>5 دقائق</strong> فقط ولا يمكن استخدامه أكثر من مرة.</p>
+        <p style="color: #7f8c8d; font-size: 13px;">صلاحية هذا الكود <strong>10 دقائق</strong> فقط ولا يمكن استخدامه أكثر من مرة.</p>
     </div>
     """
     msg.attach(MIMEText(html_content, "html"))
@@ -119,7 +143,13 @@ def send_verification_email(to_email: str, full_name: str, otp_code: str):
 def create_access_token(data: dict):
     to_encode = data.copy()
     expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "type": "access"})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def create_refresh_token(data: dict):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    to_encode.update({"exp": expire, "type": "refresh"})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 # 5. أشكال البيانات (Schemas)
@@ -127,6 +157,11 @@ class UserCreate(BaseModel):
     full_name: str
     email: EmailStr
     password: str
+
+    @field_validator("password")
+    @classmethod
+    def check_password(cls, v):
+        return validate_password_strength(v)
 
 class UserResponse(BaseModel):
     id: int
@@ -153,14 +188,60 @@ class MessageResponse(BaseModel):
 
 class Token(BaseModel):
     access_token: str
+    refresh_token: str
     token_type: str
+    expires_in: int
+    role: str
 
-# 6. تطبيق FastAPI
-app = FastAPI(title="Munsit Backend API", version="1.1.0")
+# 6. تطبيق FastAPI + Rate Limiter + Global Error Handlers
+limiter = Limiter(key_func=get_remote_address)
+app = FastAPI(title="Munsit Backend API", version="1.2.0")
+app.state.limiter = limiter
+
+@app.exception_handler(RateLimitExceeded)
+async def custom_rate_limit_handler(request: Request, exc: RateLimitExceeded):
+    return JSONResponse(
+        status_code=429,
+        content={"success": False, "error_code": "RATE_LIMIT_EXCEEDED", "message": "تم تجاوز الحد المسموح من الطلبات، يرجى المحاولة لاحقاً"}
+    )
+
+@app.exception_handler(HTTPException)
+async def custom_http_exception_handler(request: Request, exc: HTTPException):
+    error_map = {
+        400: "BAD_REQUEST",
+        401: "UNAUTHORIZED",
+        403: "FORBIDDEN",
+        404: "NOT_FOUND",
+        409: "CONFLICT",
+        429: "RATE_LIMIT_EXCEEDED",
+        500: "INTERNAL_SERVER_ERROR",
+    }
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "success": False,
+            "error_code": error_map.get(exc.status_code, "API_ERROR"),
+            "message": str(exc.detail)
+        }
+    )
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    first_error = exc.errors()[0].get("msg", "بيانات غير صالحة") if exc.errors() else "بيانات غير صالحة"
+    return JSONResponse(
+        status_code=422,
+        content={
+            "success": False,
+            "error_code": "VALIDATION_ERROR",
+            "message": first_error
+        }
+    )
+
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -168,10 +249,11 @@ app.add_middleware(
 
 @app.get("/")
 def root():
-    return {"message": "Welcome to Munsit API! Server is running."}
+    return {"message": "Welcome to Munsit API! Server is running.", "version": "1.2.0"}
 
-@app.post("/register", response_model=RegisterResponse, status_code=status.HTTP_201_CREATED)
-def register(user: UserCreate, db: Session = Depends(get_db)):
+@app.post("/api/v1/auth/register", response_model=RegisterResponse, status_code=status.HTTP_201_CREATED)
+@limiter.limit("5/minute")
+def register(request: Request, user: UserCreate, db: Session = Depends(get_db)):
     existing_user = db.query(User).filter(User.email == user.email).first()
     if existing_user:
         if existing_user.is_verified:
@@ -199,7 +281,7 @@ def register(user: UserCreate, db: Session = Depends(get_db)):
     send_verification_email(new_user.email, new_user.full_name, otp_code)
     return {"message": "تم إنشاء الحساب وإرسال كود التحقق إلى بريدك الإلكتروني", "email": new_user.email}
 
-@app.post("/auth/verify-email", response_model=MessageResponse)
+@app.post("/api/v1/auth/verify-email", response_model=MessageResponse)
 def verify_email(payload: VerifyEmailRequest, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == payload.email).first()
     if not user:
@@ -229,7 +311,7 @@ def verify_email(payload: VerifyEmailRequest, db: Session = Depends(get_db)):
     db.commit()
     return {"message": "تم تفعيل البريد الإلكتروني بنجاح"}
 
-@app.post("/auth/resend-verification", response_model=MessageResponse)
+@app.post("/api/v1/auth/resend-verification", response_model=MessageResponse)
 def resend_verification(payload: ResendVerificationRequest, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == payload.email).first()
     if not user:
@@ -254,21 +336,35 @@ def resend_verification(payload: ResendVerificationRequest, db: Session = Depend
     send_verification_email(user.email, user.full_name, otp_code)
     return {"message": "تم إرسال كود تحقق جديد إلى بريدك الإلكتروني"}
 
-@app.post("/login", response_model=Token)
-def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+@app.post("/api/v1/auth/login", response_model=Token)
+@limiter.limit("5/minute")
+def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == form_data.username).first()
     if not user or not verify_password(form_data.password, user.hashed_password):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="بيانات الدخول غير صحيحة")
     if not user.is_verified:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="يرجى تفعيل بريدك الإلكتروني أولاً قبل تسجيل الدخول")
-    return {"access_token": create_access_token(data={"sub": user.email}), "token_type": "bearer"}
+    
+    user_role = getattr(user, "role", "student") or "student"
+    token_payload = {"sub": user.email, "role": user_role}
+    
+    return {
+        "access_token": create_access_token(data=token_payload),
+        "refresh_token": create_refresh_token(data=token_payload),
+        "token_type": "bearer",
+        "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        "role": user_role
+    }
 
-@app.get("/me", response_model=UserResponse)
+@app.get("/api/v1/auth/me", response_model=UserResponse)
 def read_users_me(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
+    is_blacklisted = db.query(BlacklistedToken).filter(BlacklistedToken.token == token).first()
+    if is_blacklisted:
+        raise HTTPException(status_code=401, detail="تم تسجيل الخروج بهذا التوكن مسبقاً")
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         email: str = payload.get("sub")
-        if email is None:
+        if email is None or payload.get("type") != "access":
             raise HTTPException(status_code=401, detail="توكن غير صالح")
     except JWTError:
         raise HTTPException(status_code=401, detail="توكن غير صالح")
@@ -276,11 +372,13 @@ def read_users_me(token: str = Depends(oauth2_scheme), db: Session = Depends(get
     if user is None:
         raise HTTPException(status_code=401, detail="المستخدم غير موجود")
     return user
+
 from app.routers import auth, academic, storage, rag, ai_pipeline
 app.include_router(auth.router)
 app.include_router(academic.router)
 app.include_router(storage.router)
 app.include_router(rag.router)
 app.include_router(ai_pipeline.router)
+
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
