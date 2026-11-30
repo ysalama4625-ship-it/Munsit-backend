@@ -49,6 +49,7 @@ class User(Base):
     email = Column(String, unique=True, index=True, nullable=False)
     hashed_password = Column(String, nullable=False)
     is_verified = Column(Boolean, default=False)
+    role = Column(String, default="student")
     otp_hash = Column(String, nullable=True)
     otp_expires_at = Column(DateTime, nullable=True)
     otp_attempts = Column(Integer, default=0)
@@ -64,6 +65,7 @@ with engine.begin() as conn:
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS otp_expires_at TIMESTAMP;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS otp_attempts INTEGER DEFAULT 0;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS otp_last_sent_at TIMESTAMP;"))
+    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR DEFAULT 'student';"))
 
 # 4. إعدادات التشفير والـ Token و الـ OTP
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -131,6 +133,7 @@ class UserResponse(BaseModel):
     full_name: str
     email: EmailStr
     is_verified: bool
+    role: str = "student"
     class Config:
         from_attributes = True
 
@@ -273,7 +276,8 @@ def read_users_me(token: str = Depends(oauth2_scheme), db: Session = Depends(get
     if user is None:
         raise HTTPException(status_code=401, detail="المستخدم غير موجود")
     return user
-from app.routers import academic, storage, rag, ai_pipeline
+from app.routers import auth, academic, storage, rag, ai_pipeline
+app.include_router(auth.router)
 app.include_router(academic.router)
 app.include_router(storage.router)
 app.include_router(rag.router)
