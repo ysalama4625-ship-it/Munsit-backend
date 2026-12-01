@@ -2,9 +2,6 @@ import subprocess, sys, os, secrets, smtplib, re
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
-# تثبيت المكتبات أوتوماتيك من غير Terminal
-packages = ["fastapi", "uvicorn", "sqlalchemy", "psycopg2-binary", "python-dotenv", "passlib[bcrypt]", "python-jose[cryptography]", "pydantic[email]", "slowapi"]
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *packages])
 
 from datetime import datetime, timedelta
 from fastapi import FastAPI, Depends, HTTPException, status, Request
